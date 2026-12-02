@@ -2,8 +2,10 @@
 -- Return {entry} when a task was claimed, or {false, stream tail IDs} to wait.
 for _, stream in ipairs(KEYS) do
   local recovered = redis.call("XAUTOCLAIM", stream, ARGV[1], ARGV[2], ARGV[3], "0", "COUNT", 1)
-  if #recovered[2] > 0 then
-    return {recovered[2][1]}
+  -- Redis 6.2 can return a null entry for a deleted pending message.
+  local entry = recovered[2][1]
+  if entry then
+    return {entry}
   end
 end
 

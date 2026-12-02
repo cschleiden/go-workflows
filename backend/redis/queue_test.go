@@ -134,6 +134,28 @@ func Test_TaskQueue(t *testing.T) {
 			},
 		},
 		{
+			name: "Multi-queue dequeue skips a deleted pending entry",
+			f: func(t *testing.T, q *taskQueue[any]) {
+				ctx := t.Context()
+				require.NoError(t, q.Prepare(ctx, client, queues))
+				enqueue(t, q, queues[0], "deleted")
+				task, err := q.Dequeue(ctx, client, queues[:1], time.Hour, -1)
+				require.NoError(t, err)
+				require.NotNil(t, task)
+
+				// Delete the payload without acknowledging its pending entry.
+				deleted, err := client.XDel(ctx, q.Keys(queues[0]).StreamKey, task.TaskID).Result()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, deleted)
+				enqueue(t, q, queues[1], "live")
+
+				live, err := q.Dequeue(ctx, client, queues, 0, time.Second)
+				require.NoError(t, err)
+				require.NotNil(t, live)
+				require.Equal(t, "live", live.ID)
+			},
+		},
+		{
 			name: "Simple enqueue/dequeue",
 			f: func(t *testing.T, q *taskQueue[any]) {
 				ctx := context.Background()
