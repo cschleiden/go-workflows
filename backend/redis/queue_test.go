@@ -21,19 +21,140 @@ func Test_TaskQueue(t *testing.T) {
 	taskType := "taskType"
 
 	client := redis.NewUniversalClient(&redis.UniversalOptions{
-		Addrs:    []string{"localhost:6379"},
-		Username: "",
-		Password: "RedisPassw0rd",
-		DB:       1,
+		ClientName: "go-workflows-task-queue-test",
+		Addrs:      []string{"localhost:6379"},
+		Username:   "",
+		Password:   password,
+		DB:         1,
 	})
 
 	lockTimeout := time.Millisecond * 10
 	blockTimeout := time.Millisecond * 10
 
+	queues := []workflow.Queue{workflow.QueueDefault, core.QueueSystem}
+	enqueue := func(t *testing.T, q *taskQueue[any], queue workflow.Queue, id string) {
+		t.Helper()
+		_, err := client.Pipelined(t.Context(), func(p redis.Pipeliner) error {
+			return q.Enqueue(t.Context(), p, queue, id, nil)
+		})
+		require.NoError(t, err)
+	}
+
 	tests := []struct {
 		name string
 		f    func(t *testing.T, q *taskQueue[any])
 	}{
+		{
+			name: "Multi-queue dequeue leases only the returned task",
+			f: func(t *testing.T, q *taskQueue[any]) {
+				ctx := t.Context()
+				require.NoError(t, q.Prepare(ctx, client, queues))
+				for _, queue := range queues {
+					enqueue(t, q, queue, string(queue))
+				}
+
+				first, err := q.Dequeue(ctx, client, queues, time.Hour, -1)
+				require.NoError(t, err)
+				require.NotNil(t, first)
+
+				var pending int64
+				for _, queue := range queues {
+					pel, err := client.XPending(ctx, q.Keys(queue).StreamKey, q.groupName).Result()
+					require.NoError(t, err)
+					pending += pel.Count
+				}
+				require.EqualValues(t, 1, pending)
+
+				second, err := q.Dequeue(ctx, client, queues, time.Hour, -1)
+				require.NoError(t, err)
+				require.NotNil(t, second)
+				require.ElementsMatch(t, []string{string(queues[0]), string(queues[1])}, []string{first.ID, second.ID})
+			},
+		},
+		{
+			name: "Multi-queue pollers wake for tasks on the second queue",
+			f: func(t *testing.T, q *taskQueue[any]) {
+				ctx := t.Context()
+				require.NoError(t, q.Prepare(ctx, client, queues))
+				type result struct {
+					task *TaskItem[any]
+					err  error
+				}
+				results := make(chan result, 2)
+				for range 2 {
+					go func() {
+						task, err := q.Dequeue(ctx, client, queues, time.Hour, 5*time.Second)
+						results <- result{task, err}
+					}()
+				}
+
+				// Wait for both reads to block on Redis before producing any tasks.
+				require.Eventually(t, func() bool {
+					list, err := client.ClientList(ctx).Result()
+					if err != nil {
+						return false
+					}
+					blocked := 0
+					for _, line := range strings.Split(list, "\n") {
+						if strings.Contains(line, " name=go-workflows-task-queue-test ") && strings.Contains(line, " flags=b ") {
+							blocked++
+						}
+					}
+					return blocked == 2
+				}, 3*time.Second, 10*time.Millisecond)
+
+				for _, id := range []string{"first", "second"} {
+					enqueue(t, q, queues[1], id)
+					select {
+					case got := <-results:
+						require.NoError(t, got.err)
+						require.NotNil(t, got.task)
+						require.Equal(t, id, got.task.ID)
+					case <-time.After(3 * time.Second):
+						t.Fatal("dequeue did not wake for a task on the second queue")
+					}
+				}
+			},
+		},
+		{
+			name: "Multi-queue recovery finds an abandoned task on the second queue",
+			f: func(t *testing.T, q *taskQueue[any]) {
+				ctx := t.Context()
+				require.NoError(t, q.Prepare(ctx, client, queues))
+				enqueue(t, q, queues[1], "abandoned")
+				task, err := q.Dequeue(ctx, client, queues[1:], time.Hour, -1)
+				require.NoError(t, err)
+				require.NotNil(t, task)
+
+				worker, err := newTaskQueue[any](ctx, client, "prefix", taskType, "recovering-worker")
+				require.NoError(t, err)
+				recovered, err := worker.Dequeue(ctx, client, queues, 0, -1)
+				require.NoError(t, err)
+				require.Equal(t, task, recovered)
+			},
+		},
+		{
+			name: "Multi-queue dequeue skips a deleted pending entry",
+			f: func(t *testing.T, q *taskQueue[any]) {
+				ctx := t.Context()
+				require.NoError(t, q.Prepare(ctx, client, queues))
+				enqueue(t, q, queues[0], "deleted")
+				task, err := q.Dequeue(ctx, client, queues[:1], time.Hour, -1)
+				require.NoError(t, err)
+				require.NotNil(t, task)
+
+				// Delete the payload without acknowledging its pending entry.
+				deleted, err := client.XDel(ctx, q.Keys(queues[0]).StreamKey, task.TaskID).Result()
+				require.NoError(t, err)
+				require.EqualValues(t, 1, deleted)
+				enqueue(t, q, queues[1], "live")
+
+				live, err := q.Dequeue(ctx, client, queues, 0, time.Second)
+				require.NoError(t, err)
+				require.NotNil(t, live)
+				require.Equal(t, "live", live.ID)
+			},
+		},
 		{
 			name: "Simple enqueue/dequeue",
 			f: func(t *testing.T, q *taskQueue[any]) {
