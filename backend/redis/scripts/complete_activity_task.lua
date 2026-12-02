@@ -22,7 +22,7 @@ end
 
 local id = task[1][2][2]
 redis.call("SREM", KEYS[1], id)
-redis.call("XACK", KEYS[2], "NOMKSTREAM", ARGV[2], ARGV[1])
+redis.call("XACK", KEYS[2], ARGV[2], ARGV[1])
 redis.call("XDEL", KEYS[2], ARGV[1])
 
 -- Add event to pending events stream for workflow instance
