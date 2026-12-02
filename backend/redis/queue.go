@@ -25,7 +25,7 @@ var (
 	prepareCmd  *redis.Script
 	enqueueCmd  *redis.Script
 	completeCmd *redis.Script
-	recoverCmd  *redis.Script
+	pollCmd     *redis.Script
 	sizeCmd     *redis.Script
 )
 
@@ -68,7 +68,7 @@ func newTaskQueue[T any](ctx context.Context, rdb redis.UniversalClient, keyPref
 	cmdMapping := map[string]**redis.Script{
 		"queue/prepare.lua":  &prepareCmd,
 		"queue/enqueue.lua":  &enqueueCmd,
-		"queue/recover.lua":  &recoverCmd,
+		"queue/poll.lua":     &pollCmd,
 		"queue/complete.lua": &completeCmd,
 		"queue/size.lua":     &sizeCmd,
 	}
@@ -138,43 +138,68 @@ func (q *taskQueue[T]) Enqueue(ctx context.Context, p redis.Pipeliner, queue wor
 }
 
 func (q *taskQueue[T]) Dequeue(ctx context.Context, rdb redis.UniversalClient, queues []workflow.Queue, lockTimeout, timeout time.Duration) (*TaskItem[T], error) {
-	// Try to recover abandoned tasks
-	task, err := q.recover(ctx, rdb, queues, lockTimeout)
-	if err != nil {
-		return nil, fmt.Errorf("checking for abandoned tasks: %w", err)
+	streams := make([]string, len(queues))
+	for i, queue := range queues {
+		streams[i] = q.Keys(queue).StreamKey
+	}
+	if len(streams) == 0 {
+		return nil, errors.New("dequeueing task: no queues")
 	}
 
-	if task != nil {
-		return task, nil
-	}
+	deadline := time.Now().Add(timeout)
+	for {
+		reply, err := pollCmd.Run(ctx, rdb, streams, q.groupName, q.workerName, lockTimeout.Milliseconds()).Slice()
+		if err != nil {
+			return nil, fmt.Errorf("polling queues: %w", err)
+		}
+		if reply[0] != nil {
+			return taskFromEntry[T](reply[0].([]any))
+		}
 
-	// Check for new tasks
-	streamKeys := []string{}
-	streamIds := []string{}
-	for _, queue := range queues {
-		keys := q.Keys(queue)
-		streamKeys = append(streamKeys, keys.StreamKey)
-		streamIds = append(streamIds, ">")
-	}
+		if len(streams) == 1 {
+			// A blocking group read can safely lease a single entry from one stream.
+			result, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
+				Streams:  []string{streams[0], ">"},
+				Group:    q.groupName,
+				Consumer: q.workerName,
+				Count:    1,
+				Block:    timeout,
+			}).Result()
+			if errors.Is(err, redis.Nil) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, fmt.Errorf("dequeueing task: %w", err)
+			}
+			if len(result) == 0 || len(result[0].Messages) == 0 {
+				return nil, nil
+			}
+			return msgToTaskItem[T](&result[0].Messages[0])
+		}
 
-	// Try to dequeue from all given queues
-	ids, err := rdb.XReadGroup(ctx, &redis.XReadGroupArgs{
-		Streams:  append(streamKeys, streamIds...),
-		Group:    q.groupName,
-		Consumer: q.workerName,
-		Count:    1,
-		Block:    timeout,
-	}).Result()
-	if err != nil && !errors.Is(err, redis.Nil) {
-		return nil, fmt.Errorf("dequeueing task: %w", err)
-	}
+		wait := timeout
+		if timeout > 0 {
+			wait = time.Until(deadline)
+		}
+		if wait < 0 || (timeout > 0 && wait < time.Millisecond) {
+			return nil, nil
+		}
 
-	if len(ids) == 0 || len(ids[0].Messages) == 0 || errors.Is(err, redis.Nil) {
-		return nil, nil
+		// XREAD only waits for a change. Competing workers repeat the atomic poll
+		// to lease one task, even when several streams become ready together.
+		streamsAndIDs := make([]string, 0, 2*len(streams))
+		streamsAndIDs = append(streamsAndIDs, streams...)
+		for _, cursor := range reply[1].([]any) {
+			streamsAndIDs = append(streamsAndIDs, cursor.(string))
+		}
+		err = rdb.XRead(ctx, &redis.XReadArgs{Streams: streamsAndIDs, Count: 1, Block: wait}).Err()
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("waiting for tasks: %w", err)
+		}
 	}
-
-	msg := ids[0].Messages[0]
-	return msgToTaskItem[T](&msg)
 }
 
 func (q *taskQueue[T]) Extend(ctx context.Context, p redis.Pipeliner, queue workflow.Queue, taskID string) error {
@@ -215,51 +240,13 @@ func (q *taskQueue[T]) Data(ctx context.Context, p redis.Pipeliner, queue workfl
 	return msgToTaskItem[T](&msg[0])
 }
 
-func (q *taskQueue[T]) recover(ctx context.Context, rdb redis.UniversalClient, queues []workflow.Queue, idleTimeout time.Duration) (*TaskItem[T], error) {
-	keys := []string{}
-
-	for _, queue := range queues {
-		keys = append(keys, q.Keys(queue).StreamKey)
+func taskFromEntry[T any](entry []any) (*TaskItem[T], error) {
+	fields := entry[1].([]any)
+	values := make(map[string]any, len(fields)/2)
+	for i := 0; i < len(fields); i += 2 {
+		values[fields[i].(string)] = fields[i+1]
 	}
-
-	r, err := recoverCmd.Run(
-		ctx, rdb,
-		keys,
-		q.groupName,
-		q.workerName,
-		idleTimeout.Milliseconds(),
-		"0",
-	).Slice()
-	if err != nil {
-		if errors.Is(err, redis.Nil) {
-			return nil, nil
-		}
-
-		return nil, fmt.Errorf("recovering abandoned task: %w", err)
-	}
-
-	if len(r) > 1 {
-		msgs := r[1].([]interface{})
-		if len(msgs) > 0 && msgs[0] != nil {
-			msgData := msgs[0].([]interface{})
-
-			id := msgData[0].(string)
-			rawValues := msgData[1].([]interface{})
-			values := make(map[string]interface{})
-			for i := 0; i < len(rawValues); i += 2 {
-				key := rawValues[i].(string)
-				value := rawValues[i+1].(string)
-				values[key] = value
-			}
-
-			return msgToTaskItem[T](&redis.XMessage{
-				ID:     id,
-				Values: values,
-			})
-		}
-	}
-
-	return nil, nil
+	return msgToTaskItem[T](&redis.XMessage{ID: entry[0].(string), Values: values})
 }
 
 func msgToTaskItem[T any](msg *redis.XMessage) (*TaskItem[T], error) {
