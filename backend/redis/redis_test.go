@@ -11,7 +11,10 @@ import (
 	"github.com/cschleiden/go-workflows/backend"
 	"github.com/cschleiden/go-workflows/backend/history"
 	"github.com/cschleiden/go-workflows/backend/test"
+	"github.com/cschleiden/go-workflows/core"
+	"github.com/cschleiden/go-workflows/workflow"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -29,6 +32,39 @@ func Test_RedisBackend(t *testing.T) {
 	setup := getCreateBackend(client)
 
 	test.BackendTest(t, setup, nil)
+}
+
+func Test_CompleteActivityTaskAcknowledgesDelivery(t *testing.T) {
+	if testing.Short() {
+		t.Skip()
+	}
+
+	ctx := t.Context()
+	rdb := getClient()
+	t.Cleanup(func() { _ = rdb.Close() })
+	b := getCreateBackend(rdb)().(*redisBackend)
+	queues := []workflow.Queue{workflow.QueueDefault}
+	require.NoError(t, b.PrepareWorkflowQueues(ctx, queues))
+	require.NoError(t, b.PrepareActivityQueues(ctx, queues))
+
+	instance := core.NewWorkflowInstance("instance", "execution")
+	started := history.NewHistoryEvent(1, time.Now(), history.EventType_WorkflowExecutionStarted, &history.ExecutionStartedAttributes{Queue: workflow.QueueDefault})
+	require.NoError(t, b.CreateWorkflowInstance(ctx, instance, started))
+	task, err := b.GetWorkflowTask(ctx, queues)
+	require.NoError(t, err)
+	require.NotNil(t, task)
+	scheduled := history.NewHistoryEvent(2, time.Now(), history.EventType_ActivityScheduled, &history.ActivityScheduledAttributes{})
+	require.NoError(t, b.CompleteWorkflowTask(ctx, task, core.WorkflowInstanceStateActive, []*history.Event{started, scheduled}, []*history.Event{scheduled}, nil, nil))
+
+	activity, err := b.GetActivityTask(ctx, queues)
+	require.NoError(t, err)
+	require.NotNil(t, activity)
+	completed := history.NewPendingEvent(time.Now(), history.EventType_ActivityCompleted, &history.ActivityCompletedAttributes{})
+	require.NoError(t, b.CompleteActivityTask(ctx, activity, completed))
+
+	pending, err := rdb.XPending(ctx, b.activityQueue.Keys(activity.Queue).StreamKey, b.activityQueue.groupName).Result()
+	require.NoError(t, err)
+	require.Zero(t, pending.Count)
 }
 
 func Test_EndToEndRedisBackend(t *testing.T) {

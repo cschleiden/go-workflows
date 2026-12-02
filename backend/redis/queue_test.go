@@ -168,6 +168,10 @@ func Test_TaskQueue(t *testing.T) {
 				})
 				require.NoError(t, err)
 
+				pending, err := client.XPending(ctx, q.Keys(workflow.QueueDefault).StreamKey, q.groupName).Result()
+				require.NoError(t, err)
+				require.Zero(t, pending.Count)
+
 				time.Sleep(time.Millisecond * 10)
 
 				// Try to recover using second worker
