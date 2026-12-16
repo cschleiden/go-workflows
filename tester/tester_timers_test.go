@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/clock"
+	"github.com/cschleiden/go-workflows/backend/history"
 	"github.com/cschleiden/go-workflows/workflow"
 	"github.com/stretchr/testify/require"
 )
@@ -175,6 +177,46 @@ func Test_WallClockTimer_Canceled(t *testing.T) {
 	tester.AssertExpectations(t)
 }
 
+func Test_WallClockTimer_CancelBeforeDeadline(t *testing.T) {
+	wt := NewWorkflowTester[timerResult](workflowTimer)
+	wall := clock.NewMock()
+	wt.wallClock = wall
+	wt.runningActivities = 1
+
+	timer := &history.Event{ScheduleEventID: 1, Attributes: &history.TimerFiredAttributes{At: wt.Now().Add(time.Second)}}
+	wt.scheduleTimer(wt.wfi, timer)
+	wt.fireTimer()
+	wt.cancelTimer(wt.wfi, timer)
+
+	wall.Add(time.Second)
+	require.Empty(t, wt.callbacks)
+}
+
+func Test_WallClockTimer_CancelAfterCallbackQueued(t *testing.T) {
+	wt := NewWorkflowTester[timerResult](workflowTimer)
+	wall := clock.NewMock()
+	wt.wallClock = wall
+	wt.runningActivities = 1
+
+	first := &history.Event{ScheduleEventID: 1, Attributes: &history.TimerFiredAttributes{At: wt.Now().Add(time.Second)}}
+	second := &history.Event{ScheduleEventID: 2, Attributes: &history.TimerFiredAttributes{At: wt.Now().Add(2 * time.Second)}}
+	wt.scheduleTimer(wt.wfi, first)
+	wt.scheduleTimer(wt.wfi, second)
+	wt.fireTimer()
+	wall.Add(time.Second)
+	require.Len(t, wt.callbacks, 1)
+
+	// An activity can cancel the timer before the tester handles its callback.
+	wt.cancelTimer(wt.wfi, first)
+	wt.fireTimer()
+	require.Nil(t, (<-wt.callbacks)())
+
+	wall.Add(2 * time.Second)
+	require.Len(t, wt.callbacks, 1)
+	require.Same(t, second, (<-wt.callbacks)().HistoryEvent)
+	require.Empty(t, wt.timers)
+}
+
 func Test_Timers_SetsTimeModeCorrectly(t *testing.T) {
 	activity1 := func() error {
 		return nil
@@ -241,4 +283,30 @@ func Test_Timers_MultipleTimers(t *testing.T) {
 	_, werr := tester.WorkflowResult()
 	require.NoError(t, werr)
 	tester.AssertExpectations(t)
+}
+
+func Test_WallClockTimer_RearmAfterEarlierTimerCanceled(t *testing.T) {
+	wt := NewWorkflowTester[timerResult](workflowTimer)
+	wall := clock.NewMock()
+	wt.wallClock = wall
+	wt.runningActivities = 1
+
+	later := &history.Event{ScheduleEventID: 1, Attributes: &history.TimerFiredAttributes{At: wt.Now().Add(2 * time.Second)}}
+	earlier := &history.Event{ScheduleEventID: 2, Attributes: &history.TimerFiredAttributes{At: wt.Now().Add(time.Second)}}
+	wt.scheduleTimer(wt.wfi, later)
+	wt.fireTimer()
+	wall.Add(2 * time.Second)
+	require.Len(t, wt.callbacks, 1)
+
+	// Even the same timer can have an obsolete callback after rearming.
+	wt.scheduleTimer(wt.wfi, earlier)
+	wt.fireTimer()
+	wt.cancelTimer(wt.wfi, earlier)
+	wt.fireTimer()
+	require.Nil(t, (<-wt.callbacks)())
+
+	wall.Add(2 * time.Second)
+	require.Len(t, wt.callbacks, 1)
+	require.Same(t, later, (<-wt.callbacks)().HistoryEvent)
+	require.Empty(t, wt.timers)
 }

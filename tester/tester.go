@@ -60,6 +60,13 @@ type testTimer struct {
 	wallClockTimer *clock.Timer
 }
 
+func (tt *testTimer) stopWallClockTimer() {
+	if tt.wallClockTimer != nil {
+		tt.wallClockTimer.Stop()
+		tt.wallClockTimer = nil
+	}
+}
+
 func (tt *testTimer) fire() *history.WorkflowEvent {
 	if tt.Callback != nil {
 		(*tt.Callback)()
@@ -167,8 +174,7 @@ type workflowTester[TResult any] struct {
 	// Wall-clock start time of the workflow test run
 	startTime time.Time
 
-	timers         []*testTimer
-	wallClockTimer *clock.Timer
+	timers []*testTimer
 
 	// timerWallClockStart time.Time
 	timerMode timeMode
@@ -487,10 +493,7 @@ func (wt *workflowTester[TResult]) fireTimer() bool {
 		// Transition timer mode
 		switch newMode {
 		case TM_TimeTravel:
-			if wt.wallClockTimer != nil {
-				wt.wallClockTimer.Stop()
-				wt.wallClockTimer = nil
-			}
+			wt.timers[0].stopWallClockTimer()
 
 		case TM_WallClock:
 			// Going from time-travel to wall-clock mode. Nothing to do here.
@@ -516,28 +519,31 @@ func (wt *workflowTester[TResult]) fireTimer() bool {
 
 	case TM_WallClock:
 		{
-			if wt.wallClockTimer != nil {
+			t := wt.timers[0]
+			if t.wallClockTimer != nil {
 				// Wall-clock timer already scheduled
 				return false
 			}
-
-			t := wt.timers[0]
 
 			wt.logger.Debug("Scheduling wall-clock timer", log.AtKey, t.At)
 
 			// Determine when this should run
 			remainingTime := t.At.Sub(wt.clock.Now())
 
-			// Schedule timer
-			wt.wallClockTimer = wt.wallClock.AfterFunc(remainingTime, func() {
+			var timer *clock.Timer
+			timer = wt.wallClock.AfterFunc(remainingTime, func() {
 				wt.callbacks <- func() *history.WorkflowEvent {
-					// Remove timer
-					wt.timers = wt.timers[1:]
-					wt.wallClockTimer = nil
+					// Stop cannot retract a callback that is already queued.
+					if t.wallClockTimer != timer {
+						return nil
+					}
 
+					t.wallClockTimer = nil
+					wt.timers = wt.timers[1:]
 					return t.fire()
 				}
 			})
+			t.wallClockTimer = timer
 		}
 	}
 
@@ -759,6 +765,11 @@ func (wt *workflowTester[TResult]) scheduleActivity(wfi *core.WorkflowInstance, 
 func (wt *workflowTester[TResult]) scheduleTimer(instance *core.WorkflowInstance, event *history.Event) {
 	e := event.Attributes.(*history.TimerFiredAttributes)
 
+	// Only the first pending timer can be armed on the wall clock.
+	if len(wt.timers) > 0 && e.At.Before(wt.timers[0].At) {
+		wt.timers[0].stopWallClockTimer()
+	}
+
 	wt.timers = append(wt.timers, &testTimer{
 		Instance:        instance,
 		ScheduleEventID: event.ScheduleEventID,
@@ -777,11 +788,7 @@ func (wt *workflowTester[TResult]) scheduleTimer(instance *core.WorkflowInstance
 func (wt *workflowTester[TResult]) cancelTimer(instance *core.WorkflowInstance, event *history.Event) {
 	for i, t := range wt.timers {
 		if t.Instance != nil && t.Instance.InstanceID == instance.InstanceID && t.ScheduleEventID == event.ScheduleEventID {
-			// If this was the next timer to fire, stop the timer
-			if t.wallClockTimer != nil {
-				t.wallClockTimer.Stop()
-			}
-
+			t.stopWallClockTimer()
 			wt.timers = append(wt.timers[:i], wt.timers[i+1:]...)
 			break
 		}
